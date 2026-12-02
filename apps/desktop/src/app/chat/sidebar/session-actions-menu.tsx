@@ -35,6 +35,7 @@ import { PROFILE_SWATCHES } from '@/lib/profile-color'
 import { exportSession } from '@/lib/session-export'
 import { activeGateway } from '@/store/gateway'
 import { notify, notifyError } from '@/store/notifications'
+
 import {
   $portalAgentProjects,
   agentPortalProjectsFor,
@@ -50,6 +51,7 @@ import {
   projectRootCwd,
   refreshProjectTree
 } from '@/store/projects'
+import { SessionTimelineDialog } from './session-timeline-dialog'
 import {
   $activeSessionId,
   $connection,
@@ -447,6 +449,7 @@ function useSessionActions({
 
   const actionScope = sessionActionScope(ownerRoute, profile, ambientOnly, scope.profile)
   const [renameOpen, setRenameOpen] = useState(false)
+  const [timelineOpen, setTimelineOpen] = useState(false)
   // The rename item opens a Dialog. When a menu closes, Radix restores focus to
   // its trigger — for a sidebar row that trigger is the row's own <button>, so
   // focus lands there instead of the dialog's input: Space then activates the
@@ -607,6 +610,16 @@ function useSessionActions({
       onSelect: () => {
         triggerHaptic('selection')
         void exportSession(sessionId, { profile: actionScope.profile, title })
+      }
+    }),
+    spec({
+      disabled: !sessionId,
+      icon: 'history',
+      label: r.timeline,
+      onSelect: () => {
+        triggerHaptic('selection')
+        suppressCloseFocusRef.current = true
+        setTimelineOpen(true)
       }
     })
   ]
@@ -819,7 +832,17 @@ function useSessionActions({
     />
   )
 
-  return { deleteDialog, onCloseAutoFocus, renameDialog, renderItems }
+  const timelineDialog = (
+    <SessionTimelineDialog
+      open={timelineOpen}
+      onOpenChange={setTimelineOpen}
+      profile={profile}
+      sessionId={sessionId}
+      title={title}
+    />
+  )
+
+  return { deleteDialog, onCloseAutoFocus, renameDialog, renderItems, timelineDialog }
 }
 
 interface DeleteSessionDialogProps {
@@ -872,7 +895,7 @@ export function SessionActionsMenu({
   ...actions
 }: SessionActionsMenuProps) {
   const { t } = useI18n()
-  const { deleteDialog, onCloseAutoFocus, renameDialog, renderItems } = useSessionActions(actions)
+  const { deleteDialog, onCloseAutoFocus, renameDialog, renderItems, timelineDialog } = useSessionActions(actions)
   const menuWidth = SESSION_MENU_WIDTH[usePortalShell() ? 'portal' : 'classic']
 
   return (
@@ -891,6 +914,7 @@ export function SessionActionsMenu({
       </ActionsMenu>
       {renameDialog}
       {deleteDialog}
+      {timelineDialog}
     </>
   )
 }
@@ -901,7 +925,7 @@ interface SessionContextMenuProps extends SessionActions {
 
 export function SessionContextMenu({ children, ...actions }: SessionContextMenuProps) {
   const { t } = useI18n()
-  const { deleteDialog, onCloseAutoFocus, renameDialog, renderItems } = useSessionActions(actions)
+  const { deleteDialog, onCloseAutoFocus, renameDialog, renderItems, timelineDialog } = useSessionActions(actions)
   const menuWidth = SESSION_MENU_WIDTH[usePortalShell() ? 'portal' : 'classic']
 
   return (
@@ -916,6 +940,7 @@ export function SessionContextMenu({ children, ...actions }: SessionContextMenuP
       </ActionsContextMenu>
       {renameDialog}
       {deleteDialog}
+      {timelineDialog}
     </>
   )
 }

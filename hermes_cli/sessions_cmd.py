@@ -11,6 +11,7 @@ import os
 import shutil
 import sqlite3
 import sys
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 
@@ -1432,6 +1433,89 @@ def _cmd_stats(args, *, persistence=None):
         print(f"Database size: {_size_mb(db_path):.1f} MB")
 
 
+def _cmd_timeline(args, *, persistence=None):
+    """Cross-compression prompt timeline: two orthogonal compaction dimensions, both
+    read-only and every prompt carries its wall-clock timestamp (survives compaction of
+    the *current* conversation, whose in-memory ordering is what gets lost).
+
+    (1) lineage — rotation-style compaction (gateway / old arch): walk
+        parent_session_id chain root -> tip, mark each rotation by its summary timestamp.
+    (2) in-session — in-place compaction (agent ContextCompressor): the [CONTEXT
+        COMPACTION] summary marker rows pinned `_compressed_summary = 1`, which stay
+        inside one session_id. This is the dimension lineage-only views are blind to.
+    """
+    from hermes_cli.session_filters import format_epoch
+    from persistence.sqlite.conversation._store import timeline as timeline_store
+
+    limit = max(1, min(int(getattr(args, "limit", 200) or 200), 1000))
+    target = persistence.sessions.resolve_id(args.session_id)
+    if not target:
+        return _not_found(args.session_id)
+    segments = list(persistence.lineage.lineage(target)) or [target]
+    holder = persistence.holder()
+
+    def in_session_boundaries(sid):
+        """In-place compaction events via the shared reader (also backs the REST
+        endpoint, so the CLI and Desktop never drift apart)."""
+        return timeline_store.get_in_session_compressions(holder, sid)
+
+    data = {"session_id": target, "lineage": segments, "segments": []}
+    for i, seg in enumerate(segments):
+        sess = persistence.sessions.get(seg)
+        info = timeline_store.get_session_timeline(holder, seg, limit=1, after_row_id=0)["pagination"]
+        total = info["total"]
+        entries = []
+        # The tip segment is bounded by --limit (most prompts live there); the compacted
+        # segments before it only hold the pre-compaction prompts, which are few by
+        # construction (their active window is what got compacted).
+        cap = limit if seg == target else 1000
+        cursor = 0
+        while True:
+            got = timeline_store.get_session_timeline(holder, seg, limit=cap, after_row_id=cursor)
+            entries.extend(got["entries"])
+            if not got["pagination"]["has_more"]:
+                break
+            cursor = got["pagination"]["next_cursor"]
+        data["segments"].append({
+            "session_id": seg, "title": getattr(sess, "title", None), "source": getattr(sess, "source", None),
+            "started_at": getattr(sess, "started_at", None), "ended_at": getattr(sess, "ended_at", None),
+            "model": getattr(sess, "model", None), "prompt_count": total,
+            "compacted": i > 0, "in_session_boundaries": in_session_boundaries(seg),
+            "prompts": entries,
+        })
+    if getattr(args, "json", False):
+        print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+        return
+    if getattr(args, "segments", False):
+        # Compact view: lineage chain + each segment's in-session compaction events.
+        print(f"Session {target} — {len(segments)} lineage segment(s):")
+        for i, seg in enumerate(segments):
+            s = persistence.sessions.get(seg)
+            label = " tip" if seg == target else (" root" if i == 0 else "")
+            print(f"  [{i}] {seg}{label}  {format_epoch(getattr(s, 'started_at', None))} -> "
+                  f"{format_epoch(getattr(s, 'ended_at', None))}  ({getattr(s, 'end_reason', None) or 'open'})")
+            for b in data["segments"][i]["in_session_boundaries"]:
+                gt = datetime.fromtimestamp(b["timestamp"]).strftime("%Y-%m-%d %H:%M")
+                print(f"       ├─ in-session compression @ {gt}  {b['goal'][:70] or '(no goal line)'}")
+        return
+    print(f"Session {target} — {len(segments)} lineage segment(s), prompts with timestamps:")
+    for i, seg in enumerate(segments):
+        s = persistence.sessions.get(seg)
+        print(f"\n── segment {i + 1}/{len(segments)} · {seg} · {format_epoch(getattr(s, 'started_at', None))} · "
+              f"{getattr(s, 'source', None) or '-'} · {getattr(s, 'model', None) or '-'}")
+        bnds = data["segments"][i]["in_session_boundaries"]
+        emitted = set()
+        for e in data["segments"][i]["prompts"]:
+            for b in bnds:
+                if b["row_id"] < e["row_id"] and b["row_id"] not in emitted:
+                    emitted.add(b["row_id"])
+                    ts = datetime.fromtimestamp(b["timestamp"]).strftime("%Y-%m-%d %H:%M")
+                    print(f"  ══ in-session compression @ {ts}  "
+                          f"{b['goal'][:60] or '(no goal line)'} ══")
+            ts2 = datetime.fromtimestamp(e["timestamp"]).strftime("%m-%d %H:%M:%S")
+            print(f"  {ts2}  {e['preview'] or '(unpromptable)'}")
+
+
 # -- dispatch -----------------------------------------------------------------
 
 def _cmd_repair_profiles(args):
@@ -1461,7 +1545,7 @@ _PRE_DB_HANDLERS = {
     "discard": _cmd_discard,  # a gateway control (prompt.resolve_unknown), never a direct store write
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
 }
-_OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned"})
+_OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned", "timeline"})
 _DB_HANDLERS = {
     "list": _cmd_list, "export": _cmd_export, "delete": _cmd_delete, "rename": _cmd_rename, "pinned": _cmd_pinned,
     "prune": partial(_cmd_prune_or_archive, action="prune"), "pin": partial(_cmd_pin, pinning=True),
@@ -1469,7 +1553,7 @@ _DB_HANDLERS = {
     "retitle-skills": _cmd_retitle_skills, "browse": _cmd_browse, "optimize": _cmd_optimize,
     "clean-markers": _cmd_clean_markers, "optimize-storage": _cmd_optimize_storage,
     "repair-routing": _cmd_repair_routing, "repair-prompts": _cmd_repair_prompts, "stats": _cmd_stats,
-    "refresh-prompts": _cmd_refresh_prompts,
+    "refresh-prompts": _cmd_refresh_prompts, "timeline": _cmd_timeline,
 }
 
 
@@ -1479,6 +1563,8 @@ def _print_empty_store(action: str, args) -> None:
         print("Total sessions: 0\nTotal messages: 0")
     elif action == "pinned":
         print("[]" if getattr(args, "json", False) else "No pinned sessions. Pin one with: hermes sessions pin <session_id>")
+    elif action == "timeline":
+        print("No session store yet — nothing to show a timeline for.")
     else:
         print("No sessions found.")
 

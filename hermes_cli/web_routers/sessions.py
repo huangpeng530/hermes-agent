@@ -871,23 +871,65 @@ def _timeline_session_id(store, session_id: str, owner: str) -> str:
 async def get_session_timeline(
     session_id: str, profile: Optional[str] = None,
     limit: int = Query(500, ge=1, le=500), after_row_id: int = Query(0, ge=0),
+    expand: str = Query("", pattern="(^$|lineage)"),
 ):
     """Prompt metadata only, including compacted display history (never rewind rows).
 
     ``next_cursor`` is a stable logical first-row id; pass it as ``after_row_id``.
     Entry ``row_id`` addresses the current representative for /messages/around.
+
+    ``expand=lineage`` adds the cross-compression view (the Desktop timeline panel's
+    payload): the compression chain root -> tip, each segment's metadata, and where each
+    segment was compacted (its last in-segment compaction timestamp). Purely additive —
+    the base fields above are unchanged and older clients ignore the extras.
     """
     owner = _serving_profile(profile)
 
     def _read(store):
         sid = _timeline_session_id(store, session_id, owner)
         timeline = store.messages.read_session_timeline(sid, limit=limit, after_row_id=after_row_id)
-        return {"session_id": sid, "profile": owner,
+        data = {"session_id": sid, "profile": owner,
                 "entries": [{"row_id": e.row_id, "preview": e.preview, "timestamp": e.timestamp}
                             for e in timeline.entries],
                 "pagination": {"limit": timeline.limit, "after_row_id": timeline.after_row_id,
                                "returned": timeline.returned, "total": timeline.total,
                                "has_more": timeline.has_more, "next_cursor": timeline.next_cursor}}
+        if expand == "lineage":
+            from persistence.sqlite.conversation._store.timeline import get_in_session_compressions
+            holder = store.holder()
+            chain = list(store.lineage.lineage(sid)) or [sid]
+            segments = []
+            for index, seg in enumerate(chain):
+                sess = store.sessions.get(seg)
+                row = holder._read_one(
+                    "SELECT MAX(timestamp) FROM messages WHERE session_id = ? "
+                    "AND _compressed_summary = 1 AND compacted = 1", (seg,))
+                last_compaction = row[0] if row else None
+                segments.append({
+                    "session_id": seg, "title": getattr(sess, "title", None),
+                    "source": getattr(sess, "source", None), "model": getattr(sess, "model", None),
+                    "started_at": getattr(sess, "started_at", None),
+                    "ended_at": getattr(sess, "ended_at", None),
+                    "end_reason": getattr(sess, "end_reason", None),
+                    "last_in_segment_compaction": last_compaction,
+                    "compacted": index > 0 or last_compaction is not None,
+                    "in_session_compressions": get_in_session_compressions(holder, seg),
+                })
+            # Per-segment prompt indexes (bounded: the module's own pagination cap).
+            for i_seg, seg in enumerate(chain):
+                entries: list = []
+                cursor = 0
+                while True:
+                    page = store.messages.read_session_timeline(seg, limit=500, after_row_id=cursor)
+                    entries.extend({"row_id": e.row_id, "preview": e.preview, "timestamp": e.timestamp}
+                                   for e in page.entries)
+                    if not page.has_more:
+                        break
+                    cursor = page.next_cursor
+                segments[i_seg]["prompts"] = entries
+            data["lineage"] = chain
+            data["segments"] = segments
+        return data
 
     return await asyncio.to_thread(_with_db, profile, _read, read_only=True)
 
