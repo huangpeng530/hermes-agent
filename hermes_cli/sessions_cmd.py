@@ -1452,7 +1452,10 @@ def _cmd_timeline(args, *, persistence=None):
     if not target:
         return _not_found(args.session_id)
     segments = list(persistence.lineage.lineage(target)) or [target]
-    holder = persistence.holder()
+    # The Persistence facade only forwards PersistenceStore-declared attributes; the raw
+    # store (which carries holder()) is reached the same way tests/fixtures/storage_holder.py does.
+    from persistence_assembly import Persistence
+    holder = (persistence._bound_store() if isinstance(persistence, Persistence) else persistence).holder()
 
     def in_session_boundaries(sid):
         """In-place compaction events via the shared reader (also backs the REST
