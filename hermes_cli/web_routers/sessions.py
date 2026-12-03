@@ -896,7 +896,10 @@ async def get_session_timeline(
                                "has_more": timeline.has_more, "next_cursor": timeline.next_cursor}}
         if expand == "lineage":
             from persistence.sqlite.conversation._store.timeline import get_in_session_compressions
-            holder = store.holder()
+            from persistence_assembly import Persistence
+            # The Persistence facade only forwards PersistenceStore-declared attributes;
+            # reach the raw store for holder() (same as the CLI timeline fix).
+            holder = (store._bound_store() if isinstance(store, Persistence) else store).holder()
             chain = list(store.lineage.lineage(sid)) or [sid]
             segments = []
             for index, seg in enumerate(chain):
