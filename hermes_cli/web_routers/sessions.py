@@ -1178,7 +1178,7 @@ async def get_session_timeline(
     def _read(store):
         sid, read_sid = _timeline_session_id(store, session_id, owner)
         timeline = store.messages.read_session_timeline(read_sid, limit=limit, after_row_id=after_row_id)
-        return {"session_id": sid, "profile": owner,
+        data = {"session_id": sid, "profile": owner,
                 "entries": [{"row_id": e.row_id, "preview": e.preview, "timestamp": e.timestamp}
                             for e in timeline.entries],
                 "pagination": {"limit": timeline.limit, "after_row_id": timeline.after_row_id,
